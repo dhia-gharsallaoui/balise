@@ -260,7 +260,7 @@ SSH, a tunnel, or a firewall rule.
 balise init <vault>                       create an empty vault
 balise import <vault> --corpus D          import a Claude Code memory directory
 balise reindex <vault>                    rebuild the index from the vault
-balise serve <vault>                      REST API + MCP endpoint
+balise serve <vault>                      REST API + MCP endpoint (+ web UI with --web)
 balise mcp <vault> --stdio                standalone stdio MCP session
 balise token create|list|revoke <name>    manage agent tokens
 balise compile extract-claims <vault>     propose claims for pages missing them
@@ -279,6 +279,28 @@ defaults: built into this binary (embedded; pass --defaults to use your own)
 
 If you are editing `defaults/` in a checkout, pass `--defaults ./defaults` or that line will
 tell you your edits were ignored.
+
+## Container image
+
+The `Dockerfile` builds an image with the `balise` binary as its entrypoint, the built web UI,
+`git` and `ssh`, and the `all-MiniLM-L6-v2` embedding model baked in, so it needs no network at
+start. It runs as uid 65532.
+
+```bash
+docker run -v "$PWD/vault:/vault" -e BALISE_DSN -e BALISE_PASSWORD -p 8080:8080 \
+  ghcr.io/dhia-gharsallaoui/balise serve /vault --addr 0.0.0.0:8080
+```
+
+That one process answers the UI at `/`, the API at `/api` and MCP at `/mcp`. The UI comes from
+`balise serve --web <dir>` (env `BALISE_WEB_DIR`, preset to `/srv/web` in the image), which serves
+a built `web/dist`; without it `serve` answers only `/api` and `/mcp`. How the vault is cloned,
+reindexed and pushed is up to your deployment.
+
+Do not override `BALISE_EMBED_MODEL` (preset to the baked-in model path); the bare model id makes
+it download from huggingface.co on every load.
+
+Images are published to `ghcr.io/dhia-gharsallaoui/balise` by `.github/workflows/image.yml`,
+tagged `sha-<commit>`, `main`, and the version on a `v*` tag. Pin by digest.
 
 ## Testing
 

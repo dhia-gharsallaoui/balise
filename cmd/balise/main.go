@@ -17,6 +17,7 @@ import (
 	"github.com/dhia/balise/internal/mcp"
 	"github.com/dhia/balise/internal/registry"
 	"github.com/dhia/balise/internal/store"
+	"github.com/dhia/balise/internal/webui"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/spf13/cobra"
 )
@@ -419,7 +420,7 @@ func reindexCmd(dsn *string) *cobra.Command {
 }
 
 func serveCmd(dsn *string) *cobra.Command {
-	var addr, defaults, password string
+	var addr, defaults, password, webDir string
 	var mcpRateLimit int
 	cmd := &cobra.Command{
 		Use: "serve <vault>", Short: "Serve the API", Args: cobra.ExactArgs(1),
@@ -502,15 +503,27 @@ func serveCmd(dsn *string) *cobra.Command {
 			// database either way, but one live connection pool per process is the
 			// intent, and now serve actually delivers that.
 			outer := http.NewServeMux()
-			outer.Handle("/", api.New(q, pages, spaces, order, defaultsDir,
-				api.WithOwnerPassword(password), api.WithTokenPool(pool), api.WithEmbedder(embedder)))
+			apiHandler := api.New(q, pages, spaces, order, defaultsDir,
+				api.WithOwnerPassword(password), api.WithTokenPool(pool), api.WithEmbedder(embedder))
+			serving := "API at /api, MCP at /mcp"
+			if webDir == "" {
+				outer.Handle("/", apiHandler)
+			} else {
+				ui, err := webui.Handler(webDir)
+				if err != nil {
+					return err
+				}
+				outer.Handle("/api/", apiHandler)
+				outer.Handle("/", ui)
+				serving = "UI at /, " + serving
+			}
 			types, err := registry.Load(filepath.Join(defaultsDir, "types"))
 			if err != nil {
 				return fmt.Errorf("load type registry: %w", err)
 			}
 			outer.Handle("/mcp", mcp.NewHandler(pool, pages, order, types, mcpRateLimit, embedder))
 
-			cmd.Printf("listening on http://%s (API at /api, MCP at /mcp)\n", addr)
+			cmd.Printf("listening on http://%s (%s)\n", addr, serving)
 			return http.ListenAndServe(addr, outer)
 		},
 	}
@@ -519,6 +532,8 @@ func serveCmd(dsn *string) *cobra.Command {
 	cmd.Flags().IntVar(&mcpRateLimit, "mcp-rate-limit", 0, "MCP calls allowed per token per minute (0 = default, 60)")
 	cmd.Flags().StringVar(&password, "password", envOr("BALISE_PASSWORD", ""),
 		"owner password gating /api (env BALISE_PASSWORD); required when --addr is not loopback")
+	cmd.Flags().StringVar(&webDir, "web", envOr("BALISE_WEB_DIR", ""),
+		"directory holding the built web UI (web/dist) to serve at / (env BALISE_WEB_DIR); empty serves no UI")
 	return cmd
 }
 
