@@ -280,6 +280,27 @@ defaults: built into this binary (embedded; pass --defaults to use your own)
 If you are editing `defaults/` in a checkout, pass `--defaults ./defaults` or that line will
 tell you your edits were ignored.
 
+## Container image
+
+The `Dockerfile` builds an image with the `balise` binary as its entrypoint, the built web UI as
+static files under `/srv/web`, `git` and `ssh`, and the `all-MiniLM-L6-v2` embedding model baked
+in, so it needs no network at start. It runs as uid 65532.
+
+```bash
+docker run -v "$PWD/vault:/vault" -e BALISE_DSN -e BALISE_PASSWORD -p 8080:8080 \
+  ghcr.io/dhia-gharsallaoui/balise serve /vault --addr 0.0.0.0:8080
+```
+
+`balise serve` answers `/api` and `/mcp` only. To serve the UI, put any web server in front that
+serves `/srv/web` (falling back to `index.html`) and proxies `/api/` and `/mcp` to the server.
+How you run that, and how the vault is cloned, reindexed and pushed, is up to your deployment.
+
+Do not override `BALISE_EMBED_MODEL` (preset to the baked-in model path); the bare model id makes
+it download from huggingface.co on every load.
+
+Images are published to `ghcr.io/dhia-gharsallaoui/balise` by `.github/workflows/image.yml`,
+tagged `sha-<commit>`, `main`, and the version on a `v*` tag. Pin by digest.
+
 ## Testing
 
 ```bash
