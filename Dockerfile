@@ -50,7 +50,8 @@ COPY --from=model /opt/models /opt/models
 
 # Do not override BALISE_EMBED_MODEL: the bare model id makes rembed call huggingface.co on every load.
 ENV REMBED_CACHE=/opt/models HOME=/home/nonroot \
-    BALISE_EMBED_MODEL=/opt/models/sentence-transformers--all-MiniLM-L6-v2
+    BALISE_EMBED_MODEL=/opt/models/sentence-transformers--all-MiniLM-L6-v2 \
+    BALISE_WEB_DIR=/srv/web
 USER 65532:65532
 EXPOSE 8080
 ENTRYPOINT ["balise"]
