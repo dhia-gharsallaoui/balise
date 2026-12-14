@@ -26,7 +26,8 @@ RUN mkdir -p cmd/prefetch /opt/models \
     '}' > cmd/prefetch/main.go \
  && go run ./cmd/prefetch \
  && d="/opt/models/$(echo "${MODEL_ID}" | sed 's#/#--#')" \
- && for f in config.json model.safetensors tokenizer_config.json vocab.txt; do test -s "$d/$f" || { echo "missing $d/$f" >&2; exit 1; }; done
+ && for f in config.json model.safetensors tokenizer_config.json vocab.txt; do test -s "$d/$f" || { echo "missing $d/$f" >&2; exit 1; }; done \
+ && chmod -R a+rX /opt/models
 
 # Web UI
 FROM node:22-bookworm-slim AS web
@@ -53,5 +54,7 @@ ENV REMBED_CACHE=/opt/models HOME=/home/nonroot \
     BALISE_EMBED_MODEL=/opt/models/sentence-transformers--all-MiniLM-L6-v2 \
     BALISE_WEB_DIR=/srv/web
 USER 65532:65532
+# The cache writes its files owner-only; fail the build if the runtime user cannot read the model.
+RUN test -r "$BALISE_EMBED_MODEL/config.json" && test -r "$BALISE_EMBED_MODEL/model.safetensors"
 EXPOSE 8080
 ENTRYPOINT ["balise"]
