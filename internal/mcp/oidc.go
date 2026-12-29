@@ -47,7 +47,12 @@ func WithOIDC(v TokenChecker, resourceMetadataURL string) HandlerOption {
 
 // bearerMiddleware accepts a static token or an access token, then applies the per-caller limit.
 func bearerMiddleware(pool *pgxpool.Pool, cfg handlerConfig, limiter *ratelimit.RateLimiter, next http.Handler) http.Handler {
-	verify := func(ctx context.Context, raw string, _ *http.Request) (*sdkauth.TokenInfo, error) {
+	verify := func(ctx context.Context, raw string, r *http.Request) (*sdkauth.TokenInfo, error) {
+		// Tool handlers re-read a static token from the header, and only in the exact "Bearer " form.
+		if !oidc.LooksLikeJWT(raw) && bearerToken(r.Header) != raw {
+			slog.Warn("mcp: bearer refused", "error", "malformed authorization header")
+			return nil, sdkauth.ErrInvalidToken
+		}
 		caller, err := resolveCaller(ctx, pool, cfg.checker, raw)
 		if err != nil {
 			slog.Warn("mcp: bearer refused", "error", err)
@@ -60,6 +65,11 @@ func bearerMiddleware(pool *pgxpool.Pool, cfg handlerConfig, limiter *ratelimit.
 		}
 		return &sdkauth.TokenInfo{Expiration: expiration, Extra: map[string]any{callerKey: caller}}, nil
 	}
+	// The SDK writes this value into the challenge as is, and the challenge needs it quoted.
+	quotedURL := ""
+	if cfg.metadataURL != "" {
+		quotedURL = `"` + cfg.metadataURL + `"`
+	}
 	admit := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		caller := callerFrom(sdkauth.TokenInfoFromContext(r.Context()))
 		if caller == nil {
@@ -67,6 +77,9 @@ func bearerMiddleware(pool *pgxpool.Pool, cfg handlerConfig, limiter *ratelimit.
 			return
 		}
 		if isOIDCCaller(caller) && len(caller.Scopes) == 0 {
+			if quotedURL != "" {
+				w.Header().Set("WWW-Authenticate", "Bearer resource_metadata="+quotedURL)
+			}
 			http.Error(w, "no scope assigned", http.StatusForbidden)
 			return
 		}
@@ -76,7 +89,7 @@ func bearerMiddleware(pool *pgxpool.Pool, cfg handlerConfig, limiter *ratelimit.
 		}
 		next.ServeHTTP(w, r)
 	})
-	return sdkauth.RequireBearerToken(verify, &sdkauth.RequireBearerTokenOptions{ResourceMetadataURL: cfg.metadataURL})(admit)
+	return sdkauth.RequireBearerToken(verify, &sdkauth.RequireBearerTokenOptions{ResourceMetadataURL: quotedURL})(admit)
 }
 
 func resolveCaller(ctx context.Context, pool *pgxpool.Pool, checker TokenChecker, raw string) (*store.AgentToken, error) {

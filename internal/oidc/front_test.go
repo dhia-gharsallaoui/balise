@@ -7,9 +7,12 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/dhia/balise/internal/ratelimit"
 )
 
 const (
@@ -92,13 +95,13 @@ func TestResourceMetadataIsExact(t *testing.T) {
 func TestRegisterEchoesLoopbackRedirects(t *testing.T) {
 	h, fake := newTestFront(t, nil)
 	rec := do(h, http.MethodPost, "/oauth/register", "application/json",
-		`{"client_name":"x","client_id":"mine","redirect_uris":["http://localhost:1/callback","http://127.0.0.1/cb"]}`)
+		`{"client_name":"x","client_id":"mine","redirect_uris":["http://localhost:1/callback","http://127.0.0.1:2/cb"]}`)
 	require.Equal(t, http.StatusCreated, rec.Code)
 	var got map[string]any
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
 	require.Equal(t, frontClient, got["client_id"])
 	require.Equal(t, "none", got["token_endpoint_auth_method"])
-	require.Equal(t, []any{"http://localhost:1/callback", "http://127.0.0.1/cb"}, got["redirect_uris"])
+	require.Equal(t, []any{"http://localhost:1/callback", "http://127.0.0.1:2/cb"}, got["redirect_uris"])
 	require.Zero(t, fake.calls)
 }
 
@@ -107,6 +110,7 @@ func TestRegisterRefusesBadRequests(t *testing.T) {
 	for name, body := range map[string]string{
 		"remote":       `{"redirect_uris":["https://evil.example/cb"]}`,
 		"one is bad":   `{"redirect_uris":["http://localhost:1/cb","https://evil.example/cb"]}`,
+		"no port":      `{"redirect_uris":["http://127.0.0.1/cb"]}`,
 		"none":         `{}`,
 		"not json":     `nope`,
 		"not a string": `{"redirect_uris":[1]}`,
@@ -157,14 +161,16 @@ func TestAuthorizeRefusesWhatItMust(t *testing.T) {
 		"token response":    {"response_type": "token"},
 		"no redirect":       {"redirect_uri": ""},
 		"remote redirect":   {"redirect_uri": "https://evil.example/cb"},
-		"https loopback":    {"redirect_uri": "https://localhost/cb"},
+		"https loopback":    {"redirect_uri": "https://localhost:1/cb"},
 		"userinfo trick":    {"redirect_uri": "http://localhost:1@evil.example/cb"},
-		"userinfo loopback": {"redirect_uri": "http://evil.example@localhost/cb"},
-		"suffix trick":      {"redirect_uri": "http://localhost.evil.example/cb"},
+		"userinfo loopback": {"redirect_uri": "http://evil.example@localhost:1/cb"},
+		"suffix trick":      {"redirect_uri": "http://localhost.evil.example:1/cb"},
 		"backslash trick":   {"redirect_uri": `http://localhost\@evil.example/cb`},
-		"other loopback":    {"redirect_uri": "http://127.0.0.2/cb"},
-		"custom scheme":     {"redirect_uri": "javascript://localhost/%0aalert(1)"},
-		"fragment":          {"redirect_uri": "http://localhost/cb#x"},
+		"other loopback":    {"redirect_uri": "http://127.0.0.2:1/cb"},
+		"custom scheme":     {"redirect_uri": "javascript://localhost:1/%0aalert(1)"},
+		"fragment":          {"redirect_uri": "http://localhost:1/cb#x"},
+		"no port":           {"redirect_uri": "http://localhost/cb"},
+		"empty port":        {"redirect_uri": "http://127.0.0.1:/cb"},
 	}
 	for name, overrides := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -183,6 +189,7 @@ func TestTokenForwardsTheCodeExchange(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/oauth/token?code=from-query", strings.NewReader(url.Values{
 		"grant_type": {"authorization_code"}, "code": {"c"}, "code_verifier": {"v"}, "redirect_uri": {loopbackURI},
 		"client_id": {"client-chosen"}, "scope": {"everything"}, "resource": {frontURL + "/mcp"},
+		"Client_ID": {"x"}, "SCOPE": {"x"}, "client_secret": {"x"}, "client_assertion": {"x"}, "Code": {"x"},
 	}.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Authorization", "Basic abc")
@@ -192,7 +199,8 @@ func TestTokenForwardsTheCodeExchange(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, rec.Code)
 	require.Equal(t, `{"access_token":"x"}`, rec.Body.String())
-	require.Equal(t, "application/json; charset=utf-8", rec.Header().Get("Content-Type"))
+	require.Equal(t, "application/json", rec.Header().Get("Content-Type"))
+	require.Equal(t, "nosniff", rec.Header().Get("X-Content-Type-Options"))
 	require.Equal(t, "no-store", rec.Header().Get("Cache-Control"))
 	require.Equal(t, url.Values{
 		"grant_type": {"authorization_code"}, "code": {"c"}, "code_verifier": {"v"},
@@ -214,7 +222,8 @@ func TestTokenReturnsTheIssuersRefusalUnchanged(t *testing.T) {
 	rec := postForm(h, url.Values{"grant_type": {"authorization_code"}, "code": {"c"}})
 	require.Equal(t, http.StatusBadRequest, rec.Code)
 	require.Equal(t, `{"error":"invalid_grant"}`, rec.Body.String())
-	require.Equal(t, "application/json; charset=utf-8", rec.Header().Get("Content-Type"))
+	require.Equal(t, "application/json", rec.Header().Get("Content-Type"))
+	require.Equal(t, "nosniff", rec.Header().Get("X-Content-Type-Options"))
 	require.Equal(t, "no-store", rec.Header().Get("Cache-Control"))
 }
 
@@ -249,7 +258,7 @@ func TestTokenAnswers502WhenTheIssuerFails(t *testing.T) {
 	require.NotContains(t, rec.Body.String(), "127.0.0.1")
 
 	h, _ := newTestFront(t, func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = io.WriteString(w, strings.Repeat("a", 2<<20))
+		_, _ = io.WriteString(w, "{"+strings.Repeat("a", 2<<20))
 	})
 	require.Equal(t, http.StatusBadGateway, postForm(h, url.Values{"grant_type": {"refresh_token"}}).Code)
 }
@@ -285,7 +294,137 @@ func TestFrontDoesNotRepeatOfflineAccess(t *testing.T) {
 func TestFrontDropsARepeatedResource(t *testing.T) {
 	h, fake := newTestFront(t, answerJSON(http.StatusOK, `{}`))
 	require.Equal(t, http.StatusFound, do(h, http.MethodGet, authorizeQuery(nil)+"&resource=https%3A%2F%2Fother", "", "").Code)
-	form := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {"r"}, "resource": {"a", "b"}}
+	form := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {"r"}, "resource": {"a", "b"}, "extra": {"a", "b"}}
 	require.Equal(t, http.StatusOK, postForm(h, form).Code)
 	require.NotContains(t, fake.form, "resource")
+	require.NotContains(t, fake.form, "extra")
+}
+
+func TestTokenRefusesARemoteRedirectURI(t *testing.T) {
+	h, fake := newTestFront(t, answerJSON(http.StatusOK, `{}`))
+	for _, uri := range []string{"https://evil.example/cb", "http://localhost/cb", ""} {
+		form := url.Values{"grant_type": {"authorization_code"}, "code": {"c"}, "redirect_uri": {uri}}
+		require.Equal(t, http.StatusBadRequest, postForm(h, form).Code, uri)
+	}
+	require.Zero(t, fake.calls)
+}
+
+func TestTokenDoesNotRelayAnAnswerThatIsNotJSON(t *testing.T) {
+	for _, body := range []string{"<html>secret page</html>", "", "[1]", `"secret"`} {
+		h, _ := newTestFront(t, answerJSON(http.StatusOK, body))
+		rec := postForm(h, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {"r"}})
+		require.Equal(t, http.StatusBadGateway, rec.Code)
+		require.Equal(t, "application/json", rec.Header().Get("Content-Type"))
+		require.JSONEq(t, `{"error":"temporarily_unavailable","error_description":"the issuer did not give a usable answer"}`, rec.Body.String())
+	}
+	h, _ := newTestFront(t, answerJSON(http.StatusUnauthorized, " \n{\"error\":\"x\"}"))
+	rec := postForm(h, url.Values{"grant_type": {"refresh_token"}})
+	require.Equal(t, http.StatusUnauthorized, rec.Code)
+	require.Equal(t, " \n{\"error\":\"x\"}", rec.Body.String())
+}
+
+func limitedFront(t *testing.T, tokenURL string, perMinute, concurrent int) http.Handler {
+	t.Helper()
+	front, err := NewFront(FrontConfig{PublicURL: frontURL, ClientID: frontClient, Scope: "s"}, "https://i.example/a", tokenURL, nil)
+	require.NoError(t, err)
+	front.tokenLimiter = ratelimit.NewRateLimiter(perMinute)
+	front.registerLimiter = ratelimit.NewRateLimiter(perMinute)
+	front.upstream = make(chan struct{}, concurrent)
+	mux := http.NewServeMux()
+	front.Register(mux)
+	return mux
+}
+
+func requireLimited(t *testing.T, rec *httptest.ResponseRecorder) {
+	t.Helper()
+	require.Equal(t, http.StatusTooManyRequests, rec.Code)
+	require.Equal(t, "60", rec.Header().Get("Retry-After"))
+	require.Equal(t, "application/json", rec.Header().Get("Content-Type"))
+}
+
+func TestFrontLimitsEachAddress(t *testing.T) {
+	var calls atomic.Int64
+	issuer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		_, _ = io.WriteString(w, "{}")
+	}))
+	t.Cleanup(issuer.Close)
+	h := limitedFront(t, issuer.URL, 1, 1)
+	from := func(address, path, contentType, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		req.Header.Set("Content-Type", contentType)
+		req.RemoteAddr = address
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	for path, request := range map[string]struct {
+		contentType, body string
+		status            int
+	}{
+		"/oauth/token":    {"application/x-www-form-urlencoded", "grant_type=refresh_token&refresh_token=r", http.StatusOK},
+		"/oauth/register": {"application/json", `{"redirect_uris":["http://localhost:1/cb"]}`, http.StatusCreated},
+	} {
+		require.Equal(t, request.status, from("192.0.2.1:1000", path, request.contentType, request.body).Code)
+		requireLimited(t, from("192.0.2.1:2000", path, request.contentType, request.body))
+		require.Equal(t, request.status, from("192.0.2.2:1000", path, request.contentType, request.body).Code)
+	}
+	require.Equal(t, int64(2), calls.Load())
+}
+
+func TestTokenCapsConcurrentIssuerCalls(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	issuer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		entered <- struct{}{}
+		<-release
+		_, _ = io.WriteString(w, "{}")
+	}))
+	t.Cleanup(issuer.Close)
+	h := limitedFront(t, issuer.URL, 100, 1)
+	form := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {"r"}}
+
+	first := make(chan int, 1)
+	go func() { first <- postForm(h, form).Code }()
+	<-entered
+	requireLimited(t, postForm(h, form))
+	close(release)
+	require.Equal(t, http.StatusOK, <-first)
+
+	go func() { <-entered }()
+	require.Equal(t, http.StatusOK, postForm(h, form).Code, "a finished call frees its slot")
+}
+
+func TestNewFrontUsesTheDocumentedLimits(t *testing.T) {
+	front, err := NewFront(FrontConfig{PublicURL: frontURL, ClientID: "c", Scope: "s"}, "https://i.example/a", "https://i.example/t", nil)
+	require.NoError(t, err)
+	require.Equal(t, 16, cap(front.upstream))
+	for _, limiter := range []*ratelimit.RateLimiter{front.tokenLimiter, front.registerLimiter} {
+		for range 30 {
+			require.True(t, limiter.Allow("a"))
+		}
+		require.False(t, limiter.Allow("a"))
+	}
+}
+
+type slowReader struct {
+	*httptest.ResponseRecorder
+	onWrite func()
+}
+
+func (s slowReader) Write(p []byte) (int, error) {
+	s.onWrite()
+	return s.ResponseRecorder.Write(p)
+}
+
+func TestTokenFreesItsSlotBeforeAnsweringTheClient(t *testing.T) {
+	issuer := httptest.NewServer(answerJSON(http.StatusOK, "{}"))
+	t.Cleanup(issuer.Close)
+	h := limitedFront(t, issuer.URL, 100, 1)
+	form := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {"r"}}
+	during := 0
+	slow := slowReader{httptest.NewRecorder(), func() { during = postForm(h, form).Code }}
+	req := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	h.ServeHTTP(slow, req)
+	require.Equal(t, http.StatusOK, during)
 }

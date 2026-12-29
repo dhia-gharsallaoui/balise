@@ -68,7 +68,7 @@ func TestEndToEndWithATokenFromAnIssuer(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.False(t, remembered.IsError)
-	require.Contains(t, resultText(t, remembered), "work/memory/alice@example.com/")
+	require.Contains(t, resultText(t, remembered), "work/memory/alice@example.com-")
 
 	otherAudience, _ := postMCP(t, srv.URL, "Bearer "+issuer.Sign(t, issuer.Claims("api://other", person)))
 	require.Equal(t, http.StatusUnauthorized, otherAudience.StatusCode)

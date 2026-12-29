@@ -21,7 +21,9 @@ import (
 const (
 	testMetadataURL = "https://kb.example/.well-known/oauth-protected-resource/mcp"
 	goodJWT         = "good.jwt.token"
+	otherJWT        = "other.jwt.token"
 	noScopeJWT      = "noscope.jwt.token"
+	testChallenge   = `Bearer resource_metadata="` + testMetadataURL + `"`
 	checkerSecret   = "checker-internal-detail"
 )
 
@@ -32,6 +34,9 @@ func (fakeChecker) Verify(_ context.Context, raw string) (*oidc.Identity, error)
 	switch raw {
 	case goodJWT:
 		id.Scopes = []string{"work"}
+		return &id, nil
+	case otherJWT:
+		id.Subject, id.Scopes = "sub-2", []string{"work"}
 		return &id, nil
 	case noScopeJWT:
 		return &id, nil
@@ -100,7 +105,7 @@ func TestWithoutOIDCTheUnauthorizedAnswerIsUnchanged(t *testing.T) {
 func TestOIDCMissingBearerPointsAtTheMetadata(t *testing.T) {
 	resp, _ := postMCP(t, oidcServer(t, newTestDeps(t), 0).URL, "")
 	require.Equal(t, http.StatusUnauthorized, resp.StatusCode)
-	require.Contains(t, resp.Header.Get("WWW-Authenticate"), "resource_metadata="+testMetadataURL)
+	require.Equal(t, []string{testChallenge}, resp.Header.Values("WWW-Authenticate"))
 }
 
 func TestOIDCFaultsAnswerAFixed401(t *testing.T) {
@@ -110,7 +115,7 @@ func TestOIDCFaultsAnswerAFixed401(t *testing.T) {
 		require.Equal(t, http.StatusUnauthorized, resp.StatusCode, "bearer %q", raw)
 		require.Equal(t, "invalid token\n", body)
 		require.NotContains(t, body, checkerSecret)
-		require.Contains(t, resp.Header.Get("WWW-Authenticate"), "resource_metadata=")
+		require.Equal(t, []string{testChallenge}, resp.Header.Values("WWW-Authenticate"))
 	}
 }
 
@@ -118,6 +123,7 @@ func TestOIDCIdentityWithoutScopesIsForbidden(t *testing.T) {
 	resp, body := postMCP(t, oidcServer(t, newTestDeps(t), 0).URL, "Bearer "+noScopeJWT)
 	require.Equal(t, http.StatusForbidden, resp.StatusCode)
 	require.Equal(t, "no scope assigned\n", body)
+	require.Equal(t, []string{testChallenge}, resp.Header.Values("WWW-Authenticate"))
 }
 
 func TestOIDCIdentitySearchesOnlyItsOwnScopes(t *testing.T) {
@@ -187,6 +193,10 @@ func TestOIDCCallersAreRateLimitedByIdentity(t *testing.T) {
 	require.NotEqual(t, http.StatusTooManyRequests, first.StatusCode)
 	second, _ := postMCP(t, srv.URL, "Bearer "+goodJWT)
 	require.Equal(t, http.StatusTooManyRequests, second.StatusCode)
+	otherSubject, _ := postMCP(t, srv.URL, "Bearer "+otherJWT)
+	require.NotEqual(t, http.StatusTooManyRequests, otherSubject.StatusCode)
+	otherSubject, _ = postMCP(t, srv.URL, "Bearer "+otherJWT)
+	require.Equal(t, http.StatusTooManyRequests, otherSubject.StatusCode)
 	other, _ := postMCP(t, srv.URL, "Bearer "+raw)
 	require.NotEqual(t, http.StatusTooManyRequests, other.StatusCode)
 }
@@ -217,4 +227,27 @@ func TestAuthenticateIgnoresACallerThatIsNotAnOIDCIdentity(t *testing.T) {
 	tok, err := authenticate(context.Background(), d.pool, reqWithCaller(raw, forged))
 	require.NoError(t, err)
 	require.Equal(t, "real-one", tok.Name)
+}
+
+func TestOIDCRefusesAStaticTokenTheToolsCouldNotRead(t *testing.T) {
+	d := newTestDeps(t)
+	raw := mintToken(t, d.pool, "static-agent", []string{"work"}, []string{"read"})
+	srv := oidcServer(t, d, 0)
+	for _, scheme := range []string{"bearer ", "BEARER ", "Bearer  "} {
+		resp, body := postMCP(t, srv.URL, scheme+raw)
+		require.Equal(t, http.StatusUnauthorized, resp.StatusCode, scheme)
+		require.Equal(t, "invalid token\n", body)
+	}
+	resp, _ := postMCP(t, srv.URL, "bearer "+goodJWT)
+	require.NotEqual(t, http.StatusUnauthorized, resp.StatusCode)
+}
+
+func TestOIDCWithoutAMetadataURLSendsNoChallenge(t *testing.T) {
+	d := newTestDeps(t)
+	srv := httptest.NewServer(NewHandler(d.pool, d.pages, d.order, d.types, 0, nil, WithOIDC(fakeChecker{}, "")))
+	t.Cleanup(srv.Close)
+	for _, authorization := range []string{"", "Bearer " + noScopeJWT} {
+		resp, _ := postMCP(t, srv.URL, authorization)
+		require.Empty(t, resp.Header.Values("WWW-Authenticate"))
+	}
 }

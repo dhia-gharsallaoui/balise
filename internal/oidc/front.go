@@ -1,15 +1,19 @@
 package oidc
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
 	"strings"
+
+	"github.com/dhia/balise/internal/ratelimit"
 )
 
 const (
@@ -17,9 +21,20 @@ const (
 	maxRequestBytes  = 64 << 10
 	maxResponseBytes = 1 << 20
 
+	requestsPerMinute = 30
+	maxUpstreamCalls  = 16
+	retryAfterSeconds = "60"
+
 	authorizePath = "/oauth/authorize"
 	tokenPath     = "/oauth/token"
 	registerPath  = "/oauth/register"
+)
+
+var (
+	errBusy = errors.New("too many issuer calls in flight")
+
+	authorizeFields = []string{"state", "redirect_uri", "code_challenge", "code_challenge_method"}
+	tokenFields     = []string{"grant_type", "code", "code_verifier", "redirect_uri", "refresh_token"}
 )
 
 // FrontConfig is what the sign-in front presents to clients and requests at the issuer.
@@ -35,6 +50,10 @@ type Front struct {
 	authorizeURL *url.URL
 	tokenURL     string
 	client       *http.Client
+
+	tokenLimiter    *ratelimit.RateLimiter
+	registerLimiter *ratelimit.RateLimiter
+	upstream        chan struct{}
 }
 
 // NewFront builds a Front for the issuer's two endpoints; a nil client uses a default with a timeout.
@@ -60,7 +79,12 @@ func NewFront(cfg FrontConfig, authorizationURL, tokenURL string, client *http.C
 	// A followed redirect would resend the code or refresh token to another host.
 	direct := *client
 	direct.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	return &Front{cfg: cfg, authorizeURL: authorize, tokenURL: tokenURL, client: &direct}, nil
+	return &Front{
+		cfg: cfg, authorizeURL: authorize, tokenURL: tokenURL, client: &direct,
+		tokenLimiter:    ratelimit.NewRateLimiter(requestsPerMinute),
+		registerLimiter: ratelimit.NewRateLimiter(requestsPerMinute),
+		upstream:        make(chan struct{}, maxUpstreamCalls),
+	}, nil
 }
 
 // Register mounts the front's routes on mux.
@@ -96,6 +120,10 @@ func (f *Front) metadata(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (f *Front) register(w http.ResponseWriter, r *http.Request) {
+	if !f.registerLimiter.Allow(clientAddress(r)) {
+		refuseBusy(w)
+		return
+	}
 	var request struct {
 		RedirectURIs []string `json:"redirect_uris"`
 	}
@@ -109,7 +137,7 @@ func (f *Front) register(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, uri := range request.RedirectURIs {
 		if !isLoopbackRedirect(uri) {
-			writeError(w, http.StatusBadRequest, "invalid_redirect_uri", "only http loopback redirects are accepted")
+			writeError(w, http.StatusBadRequest, "invalid_redirect_uri", "only http loopback redirects with a port are accepted")
 			return
 		}
 	}
@@ -124,13 +152,13 @@ func (f *Front) register(w http.ResponseWriter, r *http.Request) {
 
 func (f *Front) authorize(w http.ResponseWriter, r *http.Request) {
 	query, err := url.ParseQuery(r.URL.RawQuery)
-	if err != nil || hasRepeated(query) {
+	if err != nil || hasRepeated(query, append([]string{"response_type"}, authorizeFields...)) {
 		writeError(w, http.StatusBadRequest, "invalid_request", "the query is malformed or repeats a parameter")
 		return
 	}
 	switch {
 	case !isLoopbackRedirect(query.Get("redirect_uri")):
-		writeError(w, http.StatusBadRequest, "invalid_request", "redirect_uri must be an http loopback address")
+		writeError(w, http.StatusBadRequest, "invalid_request", "redirect_uri must be an http loopback address with a port")
 		return
 	case query.Get("response_type") != "code":
 		writeError(w, http.StatusBadRequest, "unsupported_response_type", "response_type must be code")
@@ -142,7 +170,7 @@ func (f *Front) authorize(w http.ResponseWriter, r *http.Request) {
 
 	target := *f.authorizeURL
 	forwarded := target.Query()
-	for _, name := range []string{"state", "redirect_uri", "code_challenge", "code_challenge_method"} {
+	for _, name := range authorizeFields {
 		if query.Has(name) {
 			forwarded.Set(name, query.Get(name))
 		}
@@ -157,12 +185,17 @@ func (f *Front) authorize(w http.ResponseWriter, r *http.Request) {
 
 func (f *Front) token(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if !f.tokenLimiter.Allow(clientAddress(r)) {
+		refuseBusy(w)
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBytes)
 	if err := r.ParseForm(); err != nil {
 		refuseBody(w, err, "invalid_request", "the form is malformed")
 		return
 	}
-	if hasRepeated(r.PostForm) {
+	if hasRepeated(r.PostForm, tokenFields) {
 		writeError(w, http.StatusBadRequest, "invalid_request", "the form repeats a parameter")
 		return
 	}
@@ -171,47 +204,66 @@ func (f *Front) token(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	form := url.Values{}
-	for name, values := range r.PostForm {
-		if name != "resource" && name != "scope" {
-			form[name] = values
-		}
-	}
-	form.Set("client_id", f.cfg.ClientID)
-
-	status, contentType, body, err := f.exchange(r, form)
-	if err != nil {
-		slog.Warn("oidc front: token request failed", "error", err)
-		writeError(w, http.StatusBadGateway, "temporarily_unavailable", "the issuer did not answer")
+	if r.PostForm.Has("redirect_uri") && !isLoopbackRedirect(r.PostForm.Get("redirect_uri")) {
+		writeError(w, http.StatusBadRequest, "invalid_request", "redirect_uri must be an http loopback address with a port")
 		return
 	}
-	if contentType != "" {
-		w.Header().Set("Content-Type", contentType)
+
+	status, body, err := f.exchange(r, f.issuerForm(r.PostForm))
+	if errors.Is(err, errBusy) {
+		refuseBusy(w)
+		return
 	}
+	if err != nil {
+		slog.Warn("oidc front: token request failed", "error", err)
+		writeError(w, http.StatusBadGateway, "temporarily_unavailable", "the issuer did not give a usable answer")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_, _ = w.Write(body)
 }
 
-func (f *Front) exchange(r *http.Request, form url.Values) (status int, contentType string, body []byte, err error) {
+// issuerForm copies only the fields the two grants need, under this server's client id.
+func (f *Front) issuerForm(received url.Values) url.Values {
+	form := url.Values{"client_id": {f.cfg.ClientID}}
+	for _, name := range tokenFields {
+		if received.Has(name) {
+			form.Set(name, received.Get(name))
+		}
+	}
+	return form
+}
+
+func (f *Front) exchange(r *http.Request, form url.Values) (status int, body []byte, err error) {
+	select {
+	case f.upstream <- struct{}{}:
+		defer func() { <-f.upstream }()
+	default:
+		return 0, nil, errBusy
+	}
 	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, f.tokenURL, strings.NewReader(form.Encode()))
 	if err != nil {
-		return 0, "", nil, fmt.Errorf("build request: %w", err)
+		return 0, nil, fmt.Errorf("build request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
 	resp, err := f.client.Do(req)
 	if err != nil {
-		return 0, "", nil, fmt.Errorf("call issuer: %w", err)
+		return 0, nil, fmt.Errorf("call issuer: %w", err)
 	}
 	defer resp.Body.Close()
 	body, err = io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
-		return 0, "", nil, fmt.Errorf("read issuer answer: %w", err)
+		return 0, nil, fmt.Errorf("read issuer answer: %w", err)
 	}
 	if len(body) > maxResponseBytes {
-		return 0, "", nil, errors.New("issuer answer is too large")
+		return 0, nil, errors.New("issuer answer is too large")
 	}
-	return resp.StatusCode, resp.Header.Get("Content-Type"), body, nil
+	if !bytes.HasPrefix(bytes.TrimSpace(body), []byte("{")) {
+		return 0, nil, fmt.Errorf("issuer answer is not JSON (status %d)", resp.StatusCode)
+	}
+	return resp.StatusCode, body, nil
 }
 
 func isLoopbackRedirect(raw string) bool {
@@ -219,17 +271,25 @@ func isLoopbackRedirect(raw string) bool {
 	if err != nil || u.Scheme != "http" || u.User != nil || strings.Contains(raw, "#") {
 		return false
 	}
-	return u.Hostname() == "localhost" || u.Hostname() == "127.0.0.1"
+	return u.Port() != "" && (u.Hostname() == "localhost" || u.Hostname() == "127.0.0.1")
 }
 
-func hasRepeated(values url.Values) bool {
-	for name, entries := range values {
-		// OAuth lets resource repeat, and it is never forwarded.
-		if name != "resource" && len(entries) > 1 {
-			return true
-		}
+// clientAddress ignores forwarding headers, which any client can set.
+func clientAddress(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
 	}
-	return false
+	return host
+}
+
+func refuseBusy(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", retryAfterSeconds)
+	writeError(w, http.StatusTooManyRequests, "temporarily_unavailable", "too many requests")
+}
+
+func hasRepeated(values url.Values, names []string) bool {
+	return slices.ContainsFunc(names, func(name string) bool { return len(values[name]) > 1 })
 }
 
 func refuseBody(w http.ResponseWriter, err error, code, description string) {

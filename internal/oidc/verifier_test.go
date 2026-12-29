@@ -7,6 +7,7 @@ import (
 	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -40,7 +41,7 @@ func TestVerifyReturnsTheIdentityOfAValidToken(t *testing.T) {
 
 	require.NoError(t, err)
 	require.Equal(t, "abc-123", id.Subject)
-	require.Equal(t, "alice@example.com", id.Name)
+	require.Regexp(t, `^alice@example\.com-[0-9a-f]{6}$`, id.Name)
 	require.Equal(t, []string{"work", "client-acme"}, id.Scopes)
 	require.True(t, expiry.Equal(id.Expiry))
 }
@@ -115,7 +116,7 @@ func TestVerifyReadsScopesFromTheConfiguredClaim(t *testing.T) {
 		"array":                 {[]string{"Balise.Scope.work"}, []string{"work"}},
 		"space separated":       {"Balise.Scope.work openid Balise.Scope.home", []string{"work", "home"}},
 		"no prefix ignored":     {[]string{"work", "Admin", "Balise.Scope.home"}, []string{"home"}},
-		"unsafe entry dropped":  {[]string{"Balise.Scope.a/b", "Balise.Scope...", "Balise.Scope.", "Balise.Scope.ok"}, []string{"ok"}},
+		"unsafe entry dropped":  {[]string{"Balise.Scope.a/b", "Balise.Scope...", "Balise.Scope.", "Balise.Scope..git", "Balise.Scope.ok"}, []string{"ok"}},
 		"non-strings ignored":   {[]any{1, nil, "Balise.Scope.work"}, []string{"work"}},
 		"wrong type":            {42, nil},
 		"absent":                {nil, nil},
@@ -139,7 +140,7 @@ func TestVerifyReadsScopesFromTheConfiguredClaim(t *testing.T) {
 	})))
 	require.NoError(t, err)
 	require.Equal(t, []string{"work"}, id.Scopes)
-	require.Equal(t, "bob", id.Name)
+	require.Regexp(t, `^bob-[0-9a-f]{6}$`, id.Name)
 }
 
 func TestVerifyNamesTheCallerByTheFirstUsableClaim(t *testing.T) {
@@ -158,7 +159,7 @@ func TestVerifyNamesTheCallerByTheFirstUsableClaim(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			id, err := newTestVerifier(t, issuer).Verify(context.Background(), issuer.Sign(t, issuer.Claims(testAudience, tc.claims)))
 			require.NoError(t, err)
-			require.Equal(t, tc.want, id.Name)
+			require.Equal(t, tc.want+nameSuffix(issuer.URL, "subject-1"), id.Name)
 			require.False(t, strings.ContainsAny(id.Name, ":<> "))
 		})
 	}
@@ -167,7 +168,7 @@ func TestVerifyNamesTheCallerByTheFirstUsableClaim(t *testing.T) {
 func TestSanitizeNameIsAlwaysASafeSegment(t *testing.T) {
 	cases := map[string]string{
 		"alice": "alice", "A.B@C": "a.b@c", "": "unknown", ".": "unknown", "..": "unknown",
-		"../../etc": "..-..-etc", "a\x00b\nc": "a-b-c", "é": "-", "a:b": "a-b",
+		"../../etc": "---..-etc", ".git": "-git", "..a": "--a", strings.Repeat("a", 500): strings.Repeat("a", 200), "a\x00b\nc": "a-b-c", "é": "-", "a:b": "a-b",
 	}
 	for in, want := range cases {
 		got := SanitizeName(in)
@@ -216,4 +217,87 @@ func TestLooksLikeJWT(t *testing.T) {
 	for raw, want := range map[string]bool{"a.b.c": true, "..": true, "abc": false, "a.b": false, "a.b.c.d": false, "": false} {
 		require.Equal(t, want, LooksLikeJWT(raw), "input %q", raw)
 	}
+}
+
+func TestCallerNamesAreUniquePerSubject(t *testing.T) {
+	issuer := testutil.NewIssuer(t)
+	v := newTestVerifier(t, issuer)
+	nameOf := func(subject, username string) string {
+		id, err := v.Verify(context.Background(), issuer.Sign(t, issuer.Claims(testAudience, map[string]any{
+			"sub": subject, "preferred_username": username,
+		})))
+		require.NoError(t, err)
+		require.NoError(t, vault.ValidateSegment(id.Name))
+		return id.Name
+	}
+	require.NotEqual(t, nameOf("one", "alice"), nameOf("two", "alice"))
+	require.Equal(t, nameOf("one", "alice"), nameOf("one", "alice"))
+	require.False(t, strings.HasPrefix(nameOf("one", ".git"), "."))
+	require.Len(t, nameOf("one", strings.Repeat("a", 500)), 207)
+}
+
+func TestRequireSecureURL(t *testing.T) {
+	for raw, ok := range map[string]bool{
+		"https://issuer.example": true, "http://localhost:1/x": true, "http://127.0.0.1": true, "http://[::1]:1": true,
+		"http://issuer.example": false, "http://localhost.evil.example": false, "ftp://localhost": false,
+		"issuer.example": false, "https://": false, "": false,
+	} {
+		require.Equal(t, ok, RequireSecureURL(raw) == nil, "input %q", raw)
+	}
+}
+
+func TestNewVerifierRefusesInsecureURLs(t *testing.T) {
+	_, err := NewVerifier(context.Background(), Config{Issuer: "http://issuer.example", Audience: testAudience})
+	require.ErrorContains(t, err, "issuer must be https://")
+
+	for _, field := range []string{"jwks_uri", "authorization_endpoint", "token_endpoint"} {
+		t.Run(field, func(t *testing.T) {
+			srv := discoveryServer(t, func(url string) (int, string, string) {
+				doc := map[string]string{"issuer": url, "jwks_uri": url + "/k", "authorization_endpoint": url + "/a", "token_endpoint": url + "/t"}
+				doc[field] = "http://remote.example/x"
+				raw, err := json.Marshal(doc)
+				require.NoError(t, err)
+				return http.StatusOK, "application/json", string(raw)
+			})
+			_, err := NewVerifier(context.Background(), Config{Issuer: srv, Audience: testAudience})
+			require.ErrorContains(t, err, field+" must be https://")
+		})
+	}
+}
+
+func discoveryServer(t *testing.T, answer func(url string) (status int, contentType, body string)) string {
+	t.Helper()
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		status, contentType, body := answer(srv.URL)
+		w.Header().Set("Content-Type", contentType)
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+func TestIssuerClientRefusesADowngradeRedirect(t *testing.T) {
+	plain := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("the redirect was followed") }))
+	t.Cleanup(plain.Close)
+	secure := httptest.NewTLSServer(http.RedirectHandler(plain.URL, http.StatusFound))
+	t.Cleanup(secure.Close)
+
+	client := newIssuerClient(secure.Client().Transport)
+	resp, err := client.Get(secure.URL)
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
+	require.ErrorContains(t, err, "redirect")
+}
+
+func TestDiscoveryFailureNamesTheIssuerAndTrimsTheBody(t *testing.T) {
+	url := discoveryServer(t, func(string) (int, string, string) {
+		return http.StatusBadGateway, "text/html", "<html>\n\n  bad\tgateway " + strings.Repeat("x", 5000)
+	})
+	_, err := NewVerifier(context.Background(), Config{Issuer: url, Audience: testAudience})
+	require.ErrorContains(t, err, url)
+	const start = "<html> bad gateway "
+	require.True(t, strings.HasSuffix(err.Error(), ": "+start+strings.Repeat("x", 200-len(start))), err.Error())
 }

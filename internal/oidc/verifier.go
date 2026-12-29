@@ -4,9 +4,10 @@ package oidc
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
-	"net/http"
 	"strings"
 	"time"
 
@@ -20,6 +21,8 @@ const (
 	DefaultScopePrefix = "Balise.Scope."
 
 	unknownName   = "unknown"
+	maxNameBytes  = 200
+	suffixHexLen  = 6
 	issuerTimeout = 15 * time.Second
 )
 
@@ -63,16 +66,47 @@ func NewVerifier(ctx context.Context, cfg Config) (*Verifier, error) {
 	if cfg.Audience == "" {
 		return nil, errors.New("oidc: audience is required")
 	}
+	if err := RequireSecureURL(cfg.Issuer); err != nil {
+		return nil, fmt.Errorf("oidc: issuer %w", err)
+	}
 	resolved := cfg.withDefaults()
-	provider, err := gooidc.NewProvider(gooidc.ClientContext(ctx, &http.Client{Timeout: issuerTimeout}), cfg.Issuer)
+	provider, err := gooidc.NewProvider(gooidc.ClientContext(ctx, newIssuerClient(nil)), cfg.Issuer)
 	if err != nil {
-		return nil, fmt.Errorf("oidc: read issuer discovery: %w", err)
+		return nil, fmt.Errorf("oidc: read discovery of issuer %s: %w", cfg.Issuer, err)
+	}
+	if err := checkDiscovery(provider); err != nil {
+		return nil, fmt.Errorf("oidc: discovery of issuer %s: %w", cfg.Issuer, err)
 	}
 	return &Verifier{
 		cfg:      resolved,
 		provider: provider,
 		tokens:   provider.Verifier(&gooidc.Config{ClientID: cfg.Audience}),
 	}, nil
+}
+
+func checkDiscovery(provider *gooidc.Provider) error {
+	var document struct {
+		Keys string `json:"jwks_uri"`
+	}
+	if err := provider.Claims(&document); err != nil {
+		return fmt.Errorf("read document: %w", err)
+	}
+	if err := RequireSecureURL(document.Keys); err != nil {
+		return fmt.Errorf("jwks_uri %w", err)
+	}
+	endpoint := provider.Endpoint()
+	for _, optional := range []struct{ name, value string }{
+		{"authorization_endpoint", endpoint.AuthURL}, {"token_endpoint", endpoint.TokenURL},
+	} {
+		// An issuer that only serves workloads may publish neither; the front refuses their absence.
+		if optional.value == "" {
+			continue
+		}
+		if err := RequireSecureURL(optional.value); err != nil {
+			return fmt.Errorf("%s %w", optional.name, err)
+		}
+	}
+	return nil
 }
 
 func (c Config) withDefaults() Config {
@@ -103,7 +137,7 @@ func (v *Verifier) Verify(ctx context.Context, raw string) (*Identity, error) {
 	}
 	return &Identity{
 		Subject: token.Subject,
-		Name:    callerName(claims, v.cfg.NameClaims),
+		Name:    callerName(claims, v.cfg.NameClaims) + nameSuffix(v.cfg.Issuer, token.Subject),
 		Scopes:  scopesFrom(claims[v.cfg.ScopesClaim], v.cfg.ScopePrefix),
 		Expiry:  token.Expiry,
 	}, nil
@@ -145,11 +179,17 @@ func callerName(claims map[string]any, names []string) string {
 	return unknownName
 }
 
+// nameSuffix keeps apart callers whose name claims sanitise to the same text.
+func nameSuffix(issuer, subject string) string {
+	sum := sha256.Sum256([]byte(issuer + "|" + subject))
+	return "-" + hex.EncodeToString(sum[:])[:suffixHexLen]
+}
+
 func scopesFrom(claim any, prefix string) []string {
 	var scopes []string
 	for _, entry := range claimEntries(claim) {
 		scope, ok := strings.CutPrefix(entry, prefix)
-		if !ok || vault.ValidateSegment(scope) != nil {
+		if !ok || strings.HasPrefix(scope, ".") || vault.ValidateSegment(scope) != nil {
 			continue
 		}
 		scopes = append(scopes, scope)
@@ -192,5 +232,7 @@ func SanitizeName(s string) string {
 	if name == "" || name == "." || name == ".." {
 		return unknownName
 	}
-	return name
+	undotted := strings.TrimLeft(name, ".")
+	name = strings.Repeat("-", len(name)-len(undotted)) + undotted
+	return name[:min(len(name), maxNameBytes)]
 }

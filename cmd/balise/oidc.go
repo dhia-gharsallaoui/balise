@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -18,8 +19,7 @@ import (
 type oidcSettings struct {
 	issuer, audience, scopesClaim, scopePrefix, nameClaims string
 
-	front                      bool
-	clientID, scope, publicURL string
+	front, clientID, scope, publicURL string
 }
 
 func addOIDCFlags(cmd *cobra.Command) *oidcSettings {
@@ -37,24 +37,33 @@ func addOIDCFlags(cmd *cobra.Command) *oidcSettings {
 	text(&s.scope, "oidc-scope", "BALISE_OIDC_SCOPE", "", "scope the front requests at the issuer")
 	text(&s.publicURL, "public-url", "BALISE_PUBLIC_URL", "", "this server's external base URL")
 
-	front := envOr("BALISE_OIDC_FRONT", "")
-	flags.BoolVar(&s.front, "oidc-front", front == "true" || front == "1",
-		"serve the sign-in endpoints MCP clients expect and pass them through to the issuer (env BALISE_OIDC_FRONT)")
+	text(&s.front, "oidc-front", "BALISE_OIDC_FRONT", "", "true serves the sign-in endpoints MCP clients expect and passes them through to the issuer")
+	flags.Lookup("oidc-front").NoOptDefVal = "true"
 	return s
+}
+
+func (s oidcSettings) frontOn() bool {
+	return s.front == "true" || s.front == "1"
 }
 
 // validate refuses a half-configured sign-in before anything listens.
 func (s oidcSettings) validate() error {
+	if !slices.Contains([]string{"", "true", "1", "false", "0"}, s.front) {
+		return errors.New("BALISE_OIDC_FRONT (--oidc-front) must be true, 1, false or 0")
+	}
 	if s.issuer == "" {
-		if s.front {
+		if s.frontOn() {
 			return errors.New("the OIDC front needs an issuer: set BALISE_OIDC_ISSUER (or --oidc-issuer)")
 		}
 		return nil
 	}
+	if err := oidc.RequireSecureURL(s.issuer); err != nil {
+		return fmt.Errorf("BALISE_OIDC_ISSUER (--oidc-issuer) %w", err)
+	}
 	if s.audience == "" {
 		return errors.New("an OIDC issuer needs an audience: set BALISE_OIDC_AUDIENCE (or --oidc-audience)")
 	}
-	if s.front {
+	if s.frontOn() {
 		for _, required := range []struct{ value, env, flag string }{
 			{s.clientID, "BALISE_OIDC_CLIENT_ID", "--oidc-client-id"},
 			{s.scope, "BALISE_OIDC_SCOPE", "--oidc-scope"},
@@ -65,6 +74,9 @@ func (s oidcSettings) validate() error {
 			}
 		}
 	}
+	if s.frontOn() && s.audience == s.clientID {
+		return errors.New("BALISE_OIDC_AUDIENCE (--oidc-audience) must differ from the front's client id, or ID tokens would pass as access tokens")
+	}
 	if s.publicURL == "" {
 		return nil
 	}
@@ -72,15 +84,15 @@ func (s oidcSettings) validate() error {
 }
 
 func validatePublicURL(raw string) error {
-	u, err := url.Parse(raw)
-	if err != nil || u.Hostname() == "" {
-		return errors.New("BALISE_PUBLIC_URL (--public-url) is not an absolute URL")
+	if err := oidc.RequireSecureURL(raw); err != nil {
+		return fmt.Errorf("BALISE_PUBLIC_URL (--public-url) %w", err)
 	}
-	if u.Scheme != "https" && (u.Scheme != "http" || !isLoopbackAddr(u.Host)) {
-		return errors.New("BALISE_PUBLIC_URL (--public-url) must be https:// unless its host is loopback")
+	u, err := url.Parse(raw)
+	if err != nil {
+		return errors.New("BALISE_PUBLIC_URL (--public-url) must be an absolute URL")
 	}
 	// Clients look for the metadata at the root of the host, so a base path could never be discovered.
-	if strings.TrimSuffix(u.Path, "/") != "" || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
+	if strings.TrimSuffix(u.Path, "/") != "" || strings.ContainsAny(raw, "?#") || u.User != nil {
 		return errors.New("BALISE_PUBLIC_URL (--public-url) must be a scheme and host only")
 	}
 	return nil
@@ -108,13 +120,15 @@ func (s oidcSettings) mount(ctx context.Context, mux *http.ServeMux) ([]mcp.Hand
 	if err != nil {
 		return nil, err
 	}
+	// Otherwise the web UI would answer undefined discovery paths with its index page.
+	mux.Handle("/.well-known/", http.NotFoundHandler())
 	publicURL := strings.TrimSuffix(s.publicURL, "/")
 	if publicURL == "" {
 		return []mcp.HandlerOption{mcp.WithOIDC(verifier, "")}, nil
 	}
 
 	authorizationServer := s.issuer
-	if s.front {
+	if s.frontOn() {
 		authorizationURL, tokenURL := verifier.Endpoints()
 		front, err := oidc.NewFront(
 			oidc.FrontConfig{PublicURL: publicURL, ClientID: s.clientID, Scope: s.scope}, authorizationURL, tokenURL, nil)
