@@ -1,0 +1,133 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strings"
+
+	"github.com/spf13/cobra"
+
+	"github.com/dhia/balise/internal/mcp"
+	"github.com/dhia/balise/internal/oidc"
+)
+
+// oidcSettings holds serve's OpenID Connect flags; an empty issuer means sign-in is off.
+type oidcSettings struct {
+	issuer, audience, scopesClaim, scopePrefix, nameClaims string
+
+	front                      bool
+	clientID, scope, publicURL string
+}
+
+func addOIDCFlags(cmd *cobra.Command) *oidcSettings {
+	s := &oidcSettings{}
+	flags := cmd.Flags()
+	text := func(target *string, name, env, fallback, usage string) {
+		flags.StringVar(target, name, envOr(env, fallback), usage+" (env "+env+")")
+	}
+	text(&s.issuer, "oidc-issuer", "BALISE_OIDC_ISSUER", "", "OpenID Connect issuer whose access tokens /mcp accepts; empty turns this off")
+	text(&s.audience, "oidc-audience", "BALISE_OIDC_AUDIENCE", "", "audience an access token must carry")
+	text(&s.scopesClaim, "oidc-scopes-claim", "BALISE_OIDC_SCOPES_CLAIM", oidc.DefaultScopesClaim, "claim listing the caller's scopes")
+	text(&s.scopePrefix, "oidc-scope-prefix", "BALISE_OIDC_SCOPE_PREFIX", oidc.DefaultScopePrefix, "prefix marking a scope in that claim")
+	text(&s.nameClaims, "oidc-name-claims", "BALISE_OIDC_NAME_CLAIMS", strings.Join(oidc.DefaultNameClaims(), ","), "claims naming the caller, first present wins")
+	text(&s.clientID, "oidc-client-id", "BALISE_OIDC_CLIENT_ID", "", "public client registered at the issuer, used by the front")
+	text(&s.scope, "oidc-scope", "BALISE_OIDC_SCOPE", "", "scope the front requests at the issuer")
+	text(&s.publicURL, "public-url", "BALISE_PUBLIC_URL", "", "this server's external base URL")
+
+	front := envOr("BALISE_OIDC_FRONT", "")
+	flags.BoolVar(&s.front, "oidc-front", front == "true" || front == "1",
+		"serve the sign-in endpoints MCP clients expect and pass them through to the issuer (env BALISE_OIDC_FRONT)")
+	return s
+}
+
+// validate refuses a half-configured sign-in before anything listens.
+func (s oidcSettings) validate() error {
+	if s.issuer == "" {
+		if s.front {
+			return errors.New("the OIDC front needs an issuer: set BALISE_OIDC_ISSUER (or --oidc-issuer)")
+		}
+		return nil
+	}
+	if s.audience == "" {
+		return errors.New("an OIDC issuer needs an audience: set BALISE_OIDC_AUDIENCE (or --oidc-audience)")
+	}
+	if s.front {
+		for _, required := range []struct{ value, env, flag string }{
+			{s.clientID, "BALISE_OIDC_CLIENT_ID", "--oidc-client-id"},
+			{s.scope, "BALISE_OIDC_SCOPE", "--oidc-scope"},
+			{s.publicURL, "BALISE_PUBLIC_URL", "--public-url"},
+		} {
+			if required.value == "" {
+				return fmt.Errorf("the OIDC front is on but incomplete: set %s (or %s)", required.env, required.flag)
+			}
+		}
+	}
+	if s.publicURL == "" {
+		return nil
+	}
+	return validatePublicURL(s.publicURL)
+}
+
+func validatePublicURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" {
+		return errors.New("BALISE_PUBLIC_URL (--public-url) is not an absolute URL")
+	}
+	if u.Scheme != "https" && (u.Scheme != "http" || !isLoopbackAddr(u.Host)) {
+		return errors.New("BALISE_PUBLIC_URL (--public-url) must be https:// unless its host is loopback")
+	}
+	// Clients look for the metadata at the root of the host, so a base path could never be discovered.
+	if strings.TrimSuffix(u.Path, "/") != "" || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
+		return errors.New("BALISE_PUBLIC_URL (--public-url) must be a scheme and host only")
+	}
+	return nil
+}
+
+func (s oidcSettings) nameClaimList() []string {
+	var names []string
+	for _, name := range strings.Split(s.nameClaims, ",") {
+		if name = strings.TrimSpace(name); name != "" {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+// mount adds the metadata and sign-in routes to mux and returns the options /mcp needs; both are empty when off.
+func (s oidcSettings) mount(ctx context.Context, mux *http.ServeMux) ([]mcp.HandlerOption, error) {
+	if s.issuer == "" {
+		return nil, nil
+	}
+	verifier, err := oidc.NewVerifier(ctx, oidc.Config{
+		Issuer: s.issuer, Audience: s.audience,
+		ScopesClaim: s.scopesClaim, ScopePrefix: s.scopePrefix, NameClaims: s.nameClaimList(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	publicURL := strings.TrimSuffix(s.publicURL, "/")
+	if publicURL == "" {
+		return []mcp.HandlerOption{mcp.WithOIDC(verifier, "")}, nil
+	}
+
+	authorizationServer := s.issuer
+	if s.front {
+		authorizationURL, tokenURL := verifier.Endpoints()
+		front, err := oidc.NewFront(
+			oidc.FrontConfig{PublicURL: publicURL, ClientID: s.clientID, Scope: s.scope}, authorizationURL, tokenURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		front.Register(mux)
+		authorizationServer = publicURL
+	}
+
+	const metadataPath = "/.well-known/oauth-protected-resource"
+	metadata := oidc.ResourceMetadataHandler(publicURL+"/mcp", []string{authorizationServer})
+	mux.Handle("GET "+metadataPath, metadata)
+	mux.Handle("GET "+metadataPath+"/mcp", metadata)
+	return []mcp.HandlerOption{mcp.WithOIDC(verifier, publicURL+metadataPath+"/mcp")}, nil
+}

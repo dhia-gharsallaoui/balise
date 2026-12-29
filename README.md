@@ -254,6 +254,44 @@ because a flag was forgotten.
 There is no TLS here. Over plain HTTP the password crosses the wire in the clear; put this behind
 SSH, a tunnel, or a firewall rule.
 
+### Sign-in with OpenID Connect
+
+Off by default: agents present a token from `balise token create`, and no identity provider is
+needed. Set `BALISE_OIDC_ISSUER` and `/mcp` also accepts access tokens from that one issuer. Static
+tokens keep working beside them.
+
+A token must be signed by the issuer, unexpired, and carry the configured audience. The caller's
+scopes are the entries of one claim that start with a prefix, prefix removed: with the defaults,
+`Balise.Scope.work` in `roles` grants the scope `work`. A caller with no such entry gets a 403. Its
+capabilities are `read`, `remember` and `propose`. A service that gets a token from the same issuer
+without a browser works the same way.
+
+| Setting | Meaning |
+|---|---|
+| `BALISE_OIDC_ISSUER` | The issuer URL. Its discovery document must be reachable at start. |
+| `BALISE_OIDC_AUDIENCE` | The audience a token must carry. Required with an issuer. |
+| `BALISE_OIDC_SCOPES_CLAIM` | The claim listing scopes (default `roles`), an array or a space-separated string. |
+| `BALISE_OIDC_SCOPE_PREFIX` | The prefix marking a scope in it (default `Balise.Scope.`). |
+| `BALISE_OIDC_NAME_CLAIMS` | Claims that name the caller, first present wins (default `preferred_username,email,azp,sub`). |
+| `BALISE_PUBLIC_URL` | This server's external address, scheme and host only. `https://` unless it is loopback. |
+| `BALISE_OIDC_FRONT` | `true` turns the sign-in front on (default off). |
+| `BALISE_OIDC_CLIENT_ID` | The front's public client, registered at the issuer with loopback redirects. |
+| `BALISE_OIDC_SCOPE` | The scope the front requests; `offline_access` is added. |
+
+Each has a `balise serve` flag of the same name (`--oidc-issuer`, `--public-url`, ...).
+
+There are two modes:
+
+- **Validation only.** Balise checks tokens, and with `BALISE_PUBLIC_URL` set its metadata sends
+  clients to the issuer to sign in. Use it when the issuer supports what MCP clients need, such as
+  client registration.
+- **With the front.** Balise serves the authorization endpoints itself and passes them through to
+  the issuer, with the client id and scope fixed. Clients need only the `/mcp` address. Balise
+  issues no token of its own and stores nothing. It needs the client id, scope and public URL.
+
+A name made from a claim is lower-cased, and any character outside `a-z 0-9 . _ @ -` becomes `-`.
+Use name claims that are unique per person: two callers with the same name share a memory folder.
+
 ## CLI
 
 ```
