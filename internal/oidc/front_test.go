@@ -428,3 +428,29 @@ func TestTokenFreesItsSlotBeforeAnsweringTheClient(t *testing.T) {
 	h.ServeHTTP(slow, req)
 	require.Equal(t, http.StatusOK, during)
 }
+
+func TestFrontUsesTheConfiguredRateLimit(t *testing.T) {
+	issuer := httptest.NewServer(answerJSON(http.StatusOK, "{}"))
+	t.Cleanup(issuer.Close)
+	cfg := FrontConfig{PublicURL: frontURL, ClientID: frontClient, Scope: "s", RatePerMinute: 2}
+	front, err := NewFront(cfg, "https://i.example/a", issuer.URL, nil)
+	require.NoError(t, err)
+	mux := http.NewServeMux()
+	front.Register(mux)
+	token := func() *httptest.ResponseRecorder {
+		return postForm(mux, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {"r"}})
+	}
+	register := func() *httptest.ResponseRecorder {
+		return do(mux, http.MethodPost, "/oauth/register", "application/json", `{"redirect_uris":["http://localhost:1/cb"]}`)
+	}
+	for range 2 {
+		require.Equal(t, http.StatusOK, token().Code)
+		require.Equal(t, http.StatusCreated, register().Code)
+	}
+	requireLimited(t, token())
+	requireLimited(t, register())
+
+	cfg.RatePerMinute = -1
+	_, err = NewFront(cfg, "https://i.example/a", issuer.URL, nil)
+	require.ErrorContains(t, err, "rate")
+}

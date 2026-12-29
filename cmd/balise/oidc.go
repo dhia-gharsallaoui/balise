@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -15,11 +16,13 @@ import (
 	"github.com/dhia/balise/internal/oidc"
 )
 
+const maxOIDCRateLimit = 100000
+
 // oidcSettings holds serve's OpenID Connect flags; an empty issuer means sign-in is off.
 type oidcSettings struct {
 	issuer, audience, scopesClaim, scopePrefix, nameClaims string
 
-	front, clientID, scope, publicURL string
+	front, clientID, scope, publicURL, rateLimit string
 }
 
 func addOIDCFlags(cmd *cobra.Command) *oidcSettings {
@@ -38,12 +41,26 @@ func addOIDCFlags(cmd *cobra.Command) *oidcSettings {
 	text(&s.publicURL, "public-url", "BALISE_PUBLIC_URL", "", "this server's external base URL")
 
 	text(&s.front, "oidc-front", "BALISE_OIDC_FRONT", "", "true serves the sign-in endpoints MCP clients expect and passes them through to the issuer")
+	text(&s.rateLimit, "oidc-rate-limit", "BALISE_OIDC_RATE_LIMIT", strconv.Itoa(oidc.DefaultRatePerMinute),
+		"requests per minute the front allows per client address, for each limited route")
 	flags.Lookup("oidc-front").NoOptDefVal = "true"
 	return s
 }
 
 func (s oidcSettings) frontOn() bool {
 	return s.front == "true" || s.front == "1"
+}
+
+// ratePerMinute returns the configured limit; an empty setting means the default.
+func (s oidcSettings) ratePerMinute() (int, error) {
+	if s.rateLimit == "" {
+		return oidc.DefaultRatePerMinute, nil
+	}
+	limit, err := strconv.Atoi(s.rateLimit)
+	if err != nil || limit < 1 || limit > maxOIDCRateLimit {
+		return 0, fmt.Errorf("BALISE_OIDC_RATE_LIMIT (--oidc-rate-limit) must be an integer from 1 to %d", maxOIDCRateLimit)
+	}
+	return limit, nil
 }
 
 // validate refuses a half-configured sign-in before anything listens.
@@ -72,6 +89,11 @@ func (s oidcSettings) validate() error {
 			if required.value == "" {
 				return fmt.Errorf("the OIDC front is on but incomplete: set %s (or %s)", required.env, required.flag)
 			}
+		}
+	}
+	if s.frontOn() {
+		if _, err := s.ratePerMinute(); err != nil {
+			return err
 		}
 	}
 	if s.frontOn() && s.audience == s.clientID {
@@ -129,9 +151,13 @@ func (s oidcSettings) mount(ctx context.Context, mux *http.ServeMux) ([]mcp.Hand
 
 	authorizationServer := s.issuer
 	if s.frontOn() {
+		limit, err := s.ratePerMinute()
+		if err != nil {
+			return nil, err
+		}
 		authorizationURL, tokenURL := verifier.Endpoints()
 		front, err := oidc.NewFront(
-			oidc.FrontConfig{PublicURL: publicURL, ClientID: s.clientID, Scope: s.scope}, authorizationURL, tokenURL, nil)
+			oidc.FrontConfig{PublicURL: publicURL, ClientID: s.clientID, Scope: s.scope, RatePerMinute: limit}, authorizationURL, tokenURL, nil)
 		if err != nil {
 			return nil, err
 		}

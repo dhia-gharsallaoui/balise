@@ -16,12 +16,14 @@ import (
 	"github.com/dhia/balise/internal/ratelimit"
 )
 
+// DefaultRatePerMinute is the front's limit per client address and route.
+const DefaultRatePerMinute = 30
+
 const (
 	offlineAccess    = "offline_access"
 	maxRequestBytes  = 64 << 10
 	maxResponseBytes = 1 << 20
 
-	requestsPerMinute = 30
 	maxUpstreamCalls  = 16
 	retryAfterSeconds = "60"
 
@@ -37,11 +39,12 @@ var (
 	tokenFields     = []string{"grant_type", "code", "code_verifier", "redirect_uri", "refresh_token"}
 )
 
-// FrontConfig is what the sign-in front presents to clients and requests at the issuer.
+// FrontConfig is what the sign-in front presents to clients and requests at the issuer; a zero RatePerMinute means the default.
 type FrontConfig struct {
-	PublicURL string
-	ClientID  string
-	Scope     string
+	PublicURL     string
+	ClientID      string
+	Scope         string
+	RatePerMinute int
 }
 
 // Front serves the sign-in endpoints MCP clients expect and passes them through to the issuer.
@@ -66,6 +69,12 @@ func NewFront(cfg FrontConfig, authorizationURL, tokenURL string, client *http.C
 			return nil, fmt.Errorf("oidc front: %s is required", required.name)
 		}
 	}
+	if cfg.RatePerMinute < 0 {
+		return nil, errors.New("oidc front: the rate limit must be positive")
+	}
+	if cfg.RatePerMinute == 0 {
+		cfg.RatePerMinute = DefaultRatePerMinute
+	}
 	authorize, err := url.Parse(authorizationURL)
 	if err != nil {
 		return nil, fmt.Errorf("oidc front: issuer authorization endpoint: %w", err)
@@ -81,8 +90,8 @@ func NewFront(cfg FrontConfig, authorizationURL, tokenURL string, client *http.C
 	direct.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return &Front{
 		cfg: cfg, authorizeURL: authorize, tokenURL: tokenURL, client: &direct,
-		tokenLimiter:    ratelimit.NewRateLimiter(requestsPerMinute),
-		registerLimiter: ratelimit.NewRateLimiter(requestsPerMinute),
+		tokenLimiter:    ratelimit.NewRateLimiter(cfg.RatePerMinute),
+		registerLimiter: ratelimit.NewRateLimiter(cfg.RatePerMinute),
 		upstream:        make(chan struct{}, maxUpstreamCalls),
 	}, nil
 }

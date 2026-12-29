@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/spf13/cobra"
@@ -52,6 +53,15 @@ func TestOIDCSettingsValidation(t *testing.T) {
 		"loopback http issuer":      {with(func(s *oidcSettings) { s.issuer = "http://127.0.0.1:9" }), ""},
 		"audience is the client":    {with(func(s *oidcSettings) { s.audience = s.clientID }), "BALISE_OIDC_AUDIENCE"},
 		"same id without the front": {with(func(s *oidcSettings) { s.audience, s.front = s.clientID, "0" }), ""},
+		"rate limit":                {with(func(s *oidcSettings) { s.rateLimit = "600" }), ""},
+		"rate limit lowest":         {with(func(s *oidcSettings) { s.rateLimit = "1" }), ""},
+		"rate limit highest":        {with(func(s *oidcSettings) { s.rateLimit = "100000" }), ""},
+		"rate limit zero":           {with(func(s *oidcSettings) { s.rateLimit = "0" }), "BALISE_OIDC_RATE_LIMIT"},
+		"rate limit negative":       {with(func(s *oidcSettings) { s.rateLimit = "-5" }), "BALISE_OIDC_RATE_LIMIT"},
+		"rate limit not a number":   {with(func(s *oidcSettings) { s.rateLimit = "many" }), "BALISE_OIDC_RATE_LIMIT"},
+		"rate limit fraction":       {with(func(s *oidcSettings) { s.rateLimit = "1.5" }), "BALISE_OIDC_RATE_LIMIT"},
+		"rate limit too large":      {with(func(s *oidcSettings) { s.rateLimit = "100001" }), "BALISE_OIDC_RATE_LIMIT"},
+		"rate limit without front":  {with(func(s *oidcSettings) { s.front, s.rateLimit = "", "many" }), ""},
 		"front spelled 1":           {with(func(s *oidcSettings) { s.front = "1" }), ""},
 		"front spelled yes":         {with(func(s *oidcSettings) { s.front = "yes" }), "BALISE_OIDC_FRONT"},
 		"front spelled TRUE":        {oidcSettings{front: "TRUE"}, "BALISE_OIDC_FRONT"},
@@ -203,4 +213,27 @@ func TestOIDCRoutesBesideTheWebUI(t *testing.T) {
 		require.Equal(t, index, got.Body.String(), path)
 		require.Equal(t, want.Header(), got.Header(), path)
 	}
+}
+
+func TestOIDCRateLimitReachesTheFront(t *testing.T) {
+	register := func(mux http.Handler) int {
+		rec := httptest.NewRecorder()
+		body := strings.NewReader(`{"redirect_uris":["http://localhost:1/cb"]}`)
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/oauth/register", body))
+		return rec.Code
+	}
+	t.Setenv("BALISE_OIDC_RATE_LIMIT", "2")
+	s := addOIDCFlags(&cobra.Command{})
+	s.issuer, s.audience, s.front = testutil.NewIssuer(t).URL, "aud", "true"
+	s.clientID, s.scope, s.publicURL = "client", "api", "https://kb.example"
+	require.NoError(t, s.validate())
+	mux := http.NewServeMux()
+	_, err := s.mount(context.Background(), mux)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusCreated, register(mux))
+	require.Equal(t, http.StatusCreated, register(mux))
+	require.Equal(t, http.StatusTooManyRequests, register(mux))
+
+	t.Setenv("BALISE_OIDC_RATE_LIMIT", "")
+	require.Equal(t, "30", addOIDCFlags(&cobra.Command{}).rateLimit)
 }

@@ -279,6 +279,7 @@ without a browser works the same way.
 | `BALISE_OIDC_FRONT` | `true` or `1` turns the sign-in front on; `false`, `0` or unset leaves it off. |
 | `BALISE_OIDC_CLIENT_ID` | The front's public client, registered at the issuer with loopback redirects. Clients must use an explicit port. |
 | `BALISE_OIDC_SCOPE` | The scope the front requests; `offline_access` is added. |
+| `BALISE_OIDC_RATE_LIMIT` | Sign-in requests per minute per client address (default 30, up to 100000). Raise it behind a reverse proxy, where all callers share the proxy's address. |
 
 Each has a `balise serve` flag of the same name (`--oidc-issuer`, `--public-url`, ...).
 
@@ -291,9 +292,8 @@ There are two modes:
   the issuer, with the client id and scope fixed. Clients need only the `/mcp` address. Balise
   issues no token of its own and stores nothing. It needs the client id, scope and public URL.
 
-The front answers 429 beyond 30 registrations or 30 token requests per minute from one address, or
-16 token requests in flight. The address is the TCP peer's: behind a reverse proxy, all clients
-share one allowance.
+The front answers 429 beyond that rate, counted separately for registrations and token requests, or
+beyond 16 token requests in flight. The address is the TCP peer's; forwarding headers are ignored.
 
 A caller is named by its claim, lower-cased, with any character outside `a-z 0-9 . _ @ -` replaced by
 `-`, plus six characters derived from the issuer and the token's `sub`, as in
