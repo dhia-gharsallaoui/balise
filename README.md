@@ -260,7 +260,9 @@ Off by default: agents present a token from `balise token create`, and no identi
 needed. Set `BALISE_OIDC_ISSUER` and `/mcp` also accepts access tokens from that one issuer. Static
 tokens keep working beside them.
 
-A token must be signed by the issuer, unexpired, and carry the configured audience. The caller's
+A token must be signed by the issuer, unexpired, and carry the configured audience. The audience must
+be the API's own identifier, distinct from the sign-in client's id: otherwise an ID token would pass
+as an access token, so with the front on Balise refuses to start when they are equal. The caller's
 scopes are the entries of one claim that start with a prefix, prefix removed: with the defaults,
 `Balise.Scope.work` in `roles` grants the scope `work`. A caller with no such entry gets a 403. Its
 capabilities are `read`, `remember` and `propose`. A service that gets a token from the same issuer
@@ -268,14 +270,14 @@ without a browser works the same way.
 
 | Setting | Meaning |
 |---|---|
-| `BALISE_OIDC_ISSUER` | The issuer URL. Its discovery document must be reachable at start. |
+| `BALISE_OIDC_ISSUER` | The issuer URL, `https://` unless its host is loopback; the endpoints it publishes follow the same rule. Its discovery document must be reachable at start. |
 | `BALISE_OIDC_AUDIENCE` | The audience a token must carry. Required with an issuer. |
 | `BALISE_OIDC_SCOPES_CLAIM` | The claim listing scopes (default `roles`), an array or a space-separated string. |
 | `BALISE_OIDC_SCOPE_PREFIX` | The prefix marking a scope in it (default `Balise.Scope.`). |
 | `BALISE_OIDC_NAME_CLAIMS` | Claims that name the caller, first present wins (default `preferred_username,email,azp,sub`). |
 | `BALISE_PUBLIC_URL` | This server's external address, scheme and host only. `https://` unless it is loopback. |
-| `BALISE_OIDC_FRONT` | `true` turns the sign-in front on (default off). |
-| `BALISE_OIDC_CLIENT_ID` | The front's public client, registered at the issuer with loopback redirects. |
+| `BALISE_OIDC_FRONT` | `true` or `1` turns the sign-in front on; `false`, `0` or unset leaves it off. |
+| `BALISE_OIDC_CLIENT_ID` | The front's public client, registered at the issuer with loopback redirects. Clients must use an explicit port. |
 | `BALISE_OIDC_SCOPE` | The scope the front requests; `offline_access` is added. |
 
 Each has a `balise serve` flag of the same name (`--oidc-issuer`, `--public-url`, ...).
@@ -289,8 +291,13 @@ There are two modes:
   the issuer, with the client id and scope fixed. Clients need only the `/mcp` address. Balise
   issues no token of its own and stores nothing. It needs the client id, scope and public URL.
 
-A name made from a claim is lower-cased, and any character outside `a-z 0-9 . _ @ -` becomes `-`.
-Use name claims that are unique per person: two callers with the same name share a memory folder.
+The front answers 429 beyond 30 registrations or 30 token requests per minute from one address, or
+16 token requests in flight. The address is the TCP peer's: behind a reverse proxy, all clients
+share one allowance.
+
+A caller is named by its claim, lower-cased, with any character outside `a-z 0-9 . _ @ -` replaced by
+`-`, plus six characters derived from the issuer and the token's `sub`, as in
+`alice@example.com-1a2b3c`. Two people with the same name claim therefore get separate memory folders.
 
 ## CLI
 
