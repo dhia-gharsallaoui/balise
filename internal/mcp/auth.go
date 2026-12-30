@@ -113,6 +113,9 @@ func lookupLiveToken(ctx context.Context, pool *pgxpool.Pool, raw string) (*stor
 //     complexity, and a second layer of staleness on top of
 //     last_used_at, for no real benefit.
 func authenticate(ctx context.Context, pool *pgxpool.Pool, req *sdk.CallToolRequest) (*store.AgentToken, error) {
+	if caller := verifiedCaller(req); caller != nil {
+		return caller, nil
+	}
 	var header http.Header
 	if req != nil && req.Extra != nil {
 		header = req.Extra.Header

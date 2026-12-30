@@ -422,6 +422,7 @@ func reindexCmd(dsn *string) *cobra.Command {
 func serveCmd(dsn *string) *cobra.Command {
 	var addr, defaults, password, webDir string
 	var mcpRateLimit int
+	var signIn *oidcSettings
 	cmd := &cobra.Command{
 		Use: "serve <vault>", Short: "Serve the API", Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -432,6 +433,9 @@ func serveCmd(dsn *string) *cobra.Command {
 			// (the vault, the database) so the refusal is immediate and unambiguous,
 			// not a timeout buried behind a background process's log file.
 			if err := requirePasswordForNonLoopback(addr, password); err != nil {
+				return err
+			}
+			if err := signIn.validate(); err != nil {
 				return err
 			}
 
@@ -521,7 +525,14 @@ func serveCmd(dsn *string) *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("load type registry: %w", err)
 			}
-			outer.Handle("/mcp", mcp.NewHandler(pool, pages, order, types, mcpRateLimit, embedder))
+			mcpOptions, err := signIn.mount(ctx, outer)
+			if err != nil {
+				return err
+			}
+			if len(mcpOptions) > 0 {
+				serving += ", OIDC sign-in on"
+			}
+			outer.Handle("/mcp", mcp.NewHandler(pool, pages, order, types, mcpRateLimit, embedder, mcpOptions...))
 
 			cmd.Printf("listening on http://%s (%s)\n", addr, serving)
 			return http.ListenAndServe(addr, outer)
@@ -534,6 +545,7 @@ func serveCmd(dsn *string) *cobra.Command {
 		"owner password gating /api (env BALISE_PASSWORD); required when --addr is not loopback")
 	cmd.Flags().StringVar(&webDir, "web", envOr("BALISE_WEB_DIR", ""),
 		"directory holding the built web UI (web/dist) to serve at / (env BALISE_WEB_DIR); empty serves no UI")
+	signIn = addOIDCFlags(cmd)
 	return cmd
 }
 

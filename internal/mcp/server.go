@@ -128,8 +128,12 @@ func newMCPServer(pool *pgxpool.Pool, pages store.PageStore, order *registry.Ord
 // deployment, stated here and in the completion report.
 func NewHandler(
 	pool *pgxpool.Pool, pages store.PageStore, order *registry.Order, types *registry.Registry,
-	ratePerMinute int, embedder *embed.Embedder,
+	ratePerMinute int, embedder *embed.Embedder, opts ...HandlerOption,
 ) http.Handler {
+	var cfg handlerConfig
+	for _, opt := range opts {
+		opt(&cfg)
+	}
 	server := newMCPServer(pool, pages, order, types, embedder)
 
 	mcpHandler := sdk.NewStreamableHTTPHandler(
@@ -137,7 +141,11 @@ func NewHandler(
 		&sdk.StreamableHTTPOptions{Stateless: true},
 	)
 
-	return &authMiddleware{pool: pool, next: mcpHandler, limiter: ratelimit.NewRateLimiter(ratePerMinute)}
+	limiter := ratelimit.NewRateLimiter(ratePerMinute)
+	if cfg.checker != nil {
+		return bearerMiddleware(pool, cfg, limiter, mcpHandler)
+	}
+	return &authMiddleware{pool: pool, next: mcpHandler, limiter: limiter}
 }
 
 // authMiddleware rejects any request whose bearer token does not resolve
